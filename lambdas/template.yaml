@@ -1,0 +1,188 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Geolocation validation pipeline -
+  - Deploys a 1st Lambda function that fetches addresses from Redshift and sends them to an SQS queue.
+  - Another Lambda function validates the addresses using AWS Location Services and stores the results in a Data Firehose stream.
+  - Creates an SQS queue for storing addresses to validate and a dead letter queue for failed messages.
+  - The 2nd Lambda function is triggered by events from the SQS queue.
+  - Includes IAM roles for the Lambda functions with permissions to access Redshift, SQS, and CloudWatch logs.
+  - Provides parameters for the Redshift workgroup name
+  - Compatible with AWS CloudFormation and AWS SAM (Serverless Application Model).  
+
+Parameters:
+  RedshiftWorkgroupName:
+    Type: String
+    Description: The name of the Redshift Serverless workgroup
+  AWSLocationPlaceIndex:
+    Type: String
+    Description: The name of the AWS Location Services Place Index to use for address validation
+
+Globals:
+  Function:
+    Timeout: 60
+    Runtime: python3.11
+    MemorySize: 128
+
+Resources:
+  # SQS queue for storing addresses to validate
+  AddressesToCheck:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: AddressesToCheck
+      VisibilityTimeout: 65
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt AddressesToCheckDLQ.Arn
+        maxReceiveCount: 5  # Number of times a message can be retried before going to DLQ
+
+  # Dead Letter Queue for AddressesToCheck
+  AddressesToCheckDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: AddressesToCheckDLQ
+
+  # IAM Role for Lambda function that fetches addresses from Redshift
+  RedshiftGeolocation:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: GeolocationFetchAddressesRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+                - events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RedshiftAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - redshift:GetClusterCredentials
+                  - redshift-data:ExecuteStatement
+                  - redshift-data:DescribeStatement
+                  - redshift-data:GetStatementResult
+                  - redshift-serverless:GetCredentials
+                Resource: "*"
+        - PolicyName: SQSSendMessageAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt AddressesToCheck.Arn
+        - PolicyName: CloudWatchLogsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: "arn:aws:logs:*:*:*"             
+
+  # IAM Role for Lambda function that validates addresses
+  GeolocationCheckAddressRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: GeolocationCheckAddressRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SQSReadAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt AddressesToCheck.Arn
+        - PolicyName: CloudWatchLogsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: "arn:aws:logs:*:*:*"
+        - PolicyName: FirehosePutRecordPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: firehose:PutRecord
+                Resource: !Sub "arn:aws:firehose:${AWS::Region}:${AWS::AccountId}:deliverystream/GeolocationDeliveryStream"
+        - PolicyName: AWSLocationPlaceIndexAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - geo:SearchPlaceIndexForText
+                  - geo:SearchPlaceIndexForPosition
+                Resource: !Sub "arn:aws:geo:us-east-1:840245022720:place-index/${AWSLocationPlaceIndex}"
+
+  # Lambda function to read addresses from Redshift and save to SQS
+  GeolocationFetchAddresses:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: GeolocationFetchAddresses
+      CodeUri: src/fetch
+      Handler: fetch_addresses.lambda_handler
+      Role: !GetAtt RedshiftGeolocation.Arn
+      Environment:
+        Variables:
+          ENV_SQS_QUEUE_URL: !GetAtt AddressesToCheck.QueueUrl
+          ENV_REDSHIFT_WORKGROUP_NAME: !Ref RedshiftWorkgroupName
+          ENV_REDSHIFT_DB: "qoreai_db"
+          ENV_AWS_REGION: "us-east-1" 
+          ENV_BATCH_SIZE: 5000
+          ENV_MAX_QUEUE_SIZE: 5000
+
+  # Lambda function to check addresses using AWS Location Services
+  GeolocationCheckAddress:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: GeolocationCheckAddress
+      CodeUri: src/check
+      Handler: check_addresses.lambda_handler
+      Runtime: python3.11
+      Role: !GetAtt GeolocationCheckAddressRole.Arn
+      ReservedConcurrentExecutions: 5
+      Environment:
+        Variables:
+          ENV_SQS_QUEUE_URL: !GetAtt AddressesToCheck.QueueUrl
+          ENV_DOMAIN: "qoreai.com"
+          ENV_FIREHOSE_STREAM_NAME: GeolocationDeliveryStream
+          ENV_AWS_REGION: !Ref AWS::Region
+          ENV_AWS_LOCATION_PLACE_INDEX: !Ref AWSLocationPlaceIndex
+      Events:
+        SQSTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt AddressesToCheck.Arn
+            BatchSize: 10
+            Enabled: True
+
+Outputs:
+  GeolocationFetchAddressesArn:
+    Description: ARN of the GeolocationFetchAddresses Lambda function
+    Value: !GetAtt GeolocationFetchAddresses.Arn
+    Export:
+      Name: GeolocationFetchAddressesArn      

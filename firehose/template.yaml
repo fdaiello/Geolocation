@@ -1,0 +1,60 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Geolocation validation pipeline - AWS Data Firehose 
+
+Resources:
+  # S3 bucket for AWS Data Firehose
+  FirehoseBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: geolocation-data-firehose
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldObjects
+            Status: Enabled
+            ExpirationInDays: 30
+
+  # IAM Role for AWS Data Firehose
+  FirehoseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: firehose.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: FirehoseS3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # S3 Access
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:AbortMultipartUpload
+                Resource:
+                  - !Sub "arn:aws:s3:::${FirehoseBucket}/*"
+                  - !Sub "arn:aws:s3:::${FirehoseBucket}"
+
+  # AWS Data Firehose
+  GeolocationDeliveryStream:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Properties:
+      DeliveryStreamName: GeolocationDeliveryStream
+      S3DestinationConfiguration:
+        RoleARN: !GetAtt FirehoseRole.Arn
+        BucketARN: !Sub "arn:aws:s3:::${FirehoseBucket}"
+        Prefix: "data/"
+        ErrorOutputPrefix: "errors/"
+        BufferingHints:
+          SizeInMBs: 5
+          IntervalInSeconds: 300
+        CompressionFormat: UNCOMPRESSED
+        CloudWatchLoggingOptions:
+          Enabled: true
+          LogGroupName: "/aws/kinesisfirehose/GeolocationDeliveryStream"
+          LogStreamName: "GeolocationDeliveryStream-log"

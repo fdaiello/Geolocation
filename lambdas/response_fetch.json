@@ -1,0 +1,1 @@
+{"statusCode": 200, "body": "{\"message\": \"Successfully sent 1 addresses to SQS. Failed: 0\", \"batch_id\": \"c99b06f5-eec4-4849-9c12-fa665779a8d7\"}"}

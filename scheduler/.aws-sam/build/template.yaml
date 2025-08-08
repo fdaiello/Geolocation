@@ -1,0 +1,38 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Geolocation Pipeline - EventBridge Scheduler - trigger Lambda function
+  to Fetch Addresses, every 5 minutes
+Resources:
+  GeolocationFetchAddressesSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: GeolocationFetchAddressesSchedulerRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: scheduler.amazonaws.com
+          Action: sts:AssumeRole
+      Policies:
+      - PolicyName: InvokeLambda
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource:
+              Fn::ImportValue: GeolocationFetchAddressesArn
+  GeolocationFetchAddressesScheduler:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: GeolocationFetchAddressesScheduler
+      ScheduleExpression: rate(5 minutes)
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn:
+          Fn::ImportValue: GeolocationFetchAddressesArn
+        RoleArn:
+          Fn::GetAtt:
+          - GeolocationFetchAddressesSchedulerRole
+          - Arn
